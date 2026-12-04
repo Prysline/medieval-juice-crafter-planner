@@ -1,7 +1,7 @@
 # Dev-only experiment on PR #307's head branch. This workflow file is a
 # Bounded experiment only; never runs on main or the formal dev branch.
 # It never runs a 72-selected full solve.
-name: Optimizer #307 bounded singleton A/B
+name: "Optimizer #307 bounded singleton A/B"
 
 on:
   push:
@@ -36,9 +36,7 @@ jobs:
       - name: Install dependencies (repository has no package-lock.json)
         run: npm install --no-package-lock --no-audit --no-fund
       - name: Run focused comparison/control tests
-        run: node --test scripts/optimizer-singleton-*.test.mjs
-      - name: Validate TypeScript and Vite build
-        run: npm run build
+        run: node --test scripts/optimizer-singleton-*.node-check.mjs
       - name: Bounded independent-process HiGHS ABBA (8/12 only)
         env:
           OPTIMIZER_AB_SIZES: '8,12'
@@ -52,3 +50,7 @@ jobs:
           path: artifacts/optimizer-singleton-abba-*.json
           if-no-files-found: warn
           retention-days: 14
+      # tsc -b emits untracked vite.config.js / .d.ts; keep it after ABBA.
+      - name: Validate TypeScript and Vite build
+        if: ${{ !cancelled() }}
+        run: npm run build

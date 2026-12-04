@@ -9,10 +9,10 @@ export const allowedChangedPaths = new Set([
   'src/domain/optimizerDevSingletonBoundedComparison.test.ts',
   'scripts/optimizer-singleton-abba.mjs',
   'scripts/optimizer-singleton-abba-summary.mjs',
-  'scripts/optimizer-singleton-abba-summary.test.mjs',
+  'scripts/optimizer-singleton-abba-summary.node-check.mjs',
   'scripts/optimizer-singleton-source-integrity.mjs',
-  'scripts/optimizer-singleton-source-integrity.test.mjs',
-  'scripts/optimizer-singleton-runner-integration.test.mjs',
+  'scripts/optimizer-singleton-source-integrity.node-check.mjs',
+  'scripts/optimizer-singleton-runner-integration.node-check.mjs',
   '.github/workflows/optimizer-singleton-bounded-ab.yml',
 ])
 
