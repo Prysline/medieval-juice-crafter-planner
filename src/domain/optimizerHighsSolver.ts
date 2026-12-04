@@ -2297,6 +2297,7 @@ export const highsSolverAdapter: BatchOptimizerSolver = {
         Number.isInteger(maximumIngredientCostContinuationProductionCost) &&
         maximumIngredientCostContinuationProductionCost >= 0
 
+      const modelBuildStartedAt = performance.now()
       let built = buildHighsStage(
         stageDomain,
         objectiveKey,
@@ -2327,7 +2328,9 @@ export const highsSolverAdapter: BatchOptimizerSolver = {
               : undefined,
         },
       )
+      const modelBuildMs = Number((performance.now() - modelBuildStartedAt).toFixed(3))
       trace('generic-model-built', {
+        modelBuildMs,
         index: objectiveIndex + 1,
         objective: objectiveKey,
         fixedObjectives: fixes.length,
@@ -2353,8 +2356,12 @@ export const highsSolverAdapter: BatchOptimizerSolver = {
             : 0,
       })
       trace('generic-solve-start', { index: objectiveIndex + 1, objective: objectiveKey })
+      const genericSolveStartedAt = performance.now()
       let solution = await built.model.solve()
-      trace('generic-solve-end', { index: objectiveIndex + 1, objective: objectiveKey, status: solution.status })
+      trace('generic-solve-end', {
+        index: objectiveIndex + 1, objective: objectiveKey, status: solution.status,
+        solveMs: Number((performance.now() - genericSolveStartedAt).toFixed(3)),
+      })
 
       if (
         (

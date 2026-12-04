@@ -1,0 +1,54 @@
+# Dev-only experiment on PR #307's head branch. This workflow file is a
+# Bounded experiment only; never runs on main or the formal dev branch.
+# It never runs a 72-selected full solve.
+name: Optimizer #307 bounded singleton A/B
+
+on:
+  push:
+    branches:
+      - dev/optimizer-singleton-operation-substitution
+    paths:
+      - .github/workflows/optimizer-singleton-bounded-ab.yml
+      - src/domain/optimizerHighsSolver.ts
+      - src/domain/optimizerDevSingletonBoundedComparison.test.ts
+      - scripts/optimizer-singleton-*.mjs
+
+permissions:
+  contents: read
+
+concurrency:
+  group: optimizer-307-abba-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  bounded-abba:
+    if: github.repository == 'Prysline/medieval-juice-crafter-planner'
+    runs-on: ubuntu-latest
+    timeout-minutes: 16
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # Integrity verifier requires the pinned #307 ancestry, not just HEAD.
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install dependencies (repository has no package-lock.json)
+        run: npm install --no-package-lock --no-audit --no-fund
+      - name: Run focused comparison/control tests
+        run: node --test scripts/optimizer-singleton-*.test.mjs
+      - name: Validate TypeScript and Vite build
+        run: npm run build
+      - name: Bounded independent-process HiGHS ABBA (8/12 only)
+        env:
+          OPTIMIZER_AB_SIZES: '8,12'
+          OPTIMIZER_AB_CAP_SEC: '60'
+        run: node scripts/optimizer-singleton-abba.mjs
+      - name: Upload report even if benchmark/validation fails
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: optimizer-307-bounded-abba-${{ github.run_id }}
+          path: artifacts/optimizer-singleton-abba-*.json
+          if-no-files-found: warn
+          retention-days: 14
