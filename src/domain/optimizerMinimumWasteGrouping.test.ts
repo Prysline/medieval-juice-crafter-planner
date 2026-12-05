@@ -611,14 +611,14 @@ function proofRecipe(
         ...(extraJuicing ? [{
           key: 'juice:' + id,
           kind: 'juicing' as const,
-          equipment: '柑橘榨汁機',
+          equipment: '柑橘榨汁機' as const,
           fromIngredientIds: [],
           toIngredientIds: [id],
         }] : []),
         {
           key: 'finish:' + id,
           kind: 'finalizing',
-          equipment: '果汁成品台',
+          equipment: '果汁成品台' as const,
           fromIngredientIds: [id],
           toIngredientIds: [id],
         },
