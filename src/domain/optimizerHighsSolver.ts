@@ -208,6 +208,59 @@ function postMaximumIngredientCostPairParitySlack(
   return globalSlack
 }
 
+// With no finished stock and full coverage, a_r <= 2*x_r for every
+// original recipe. Zero global slack forces a_r = 2*x_r for every r.
+// The assigned-cost coefficient is the same batch-cost coefficient as x_r,
+// so every feasible solution at the first two exact fixes has C = A/2.
+// Intersecting that set with an exact machine fix cannot change this identity.
+// This is only a value proof: never reuse a grouped machine assignment as
+// the final identity solution, and never pass truncated fixes to a solver.
+export function tryDerivePostMachineProductionCostFix(
+  domain: BatchOptimizationModel,
+  fixes: ObjectiveFix[],
+): number | null {
+  if (
+    fixes.length !== 3 ||
+    fixes[2].objective !== 'machineOperations' ||
+    fixes.some((fix) => !Number.isSafeInteger(fix.value)) ||
+    fixes[0].value <= 0 ||
+    fixes[1].value > 0 ||
+    fixes[2].value < 0 ||
+    postMaximumIngredientCostPairParitySlack(domain, fixes.slice(0, 2)) !== 0 ||
+    domain.recipes.length === 0 ||
+    normalizedInitialCarriedJuiceJars(domain.request).some(
+      (jar) => jar.servings !== 0,
+    )
+  ) {
+    return null
+  }
+
+  // Refuse malformed/non-integral coefficients, including hand-built
+  // domains. The nonnegative total bound also keeps the implied arithmetic
+  // within the exact JS integer range; do not round a derived optimum.
+  let maxRecipeCost = 0
+  for (const recipe of domain.recipes) {
+    if (
+      (recipe.initialFinishedServings ?? 0) !== 0 ||
+      !Number.isSafeInteger(recipe.juiceUnitIngredientCost) ||
+      recipe.juiceUnitIngredientCost < 0
+    ) {
+      return null
+    }
+    maxRecipeCost = Math.max(maxRecipeCost, recipe.juiceUnitIngredientCost)
+  }
+  const assignedCost = -fixes[1].value
+  const maxAssignedCost = domain.serviceableCustomerIds.length * maxRecipeCost
+  if (
+    !Number.isSafeInteger(maxAssignedCost) ||
+    assignedCost > maxAssignedCost
+  ) {
+    return null
+  }
+  const impliedCost = assignedCost / 2
+  return Number.isSafeInteger(impliedCost) ? impliedCost : null
+}
+
 function initialFinishedJarEmptyingThresholds(
   jars: readonly { recipeId: string | null; servings: number }[],
 ): Map<string, number[]> {
@@ -2027,6 +2080,7 @@ export const highsSolverAdapter: BatchOptimizerSolver = {
     const fixes: ObjectiveFix[] = []
     let currentDomain = domain
     let minimumCostCertificateApplied = false
+    let postMachineCostImplied = false
     let machineCertificate:
       | MachineOperationCertificateSummary
       | null = null
@@ -2176,6 +2230,37 @@ export const highsSolverAdapter: BatchOptimizerSolver = {
       }
 
       if (objectiveKey === 'cost') {
+        // Only skip the redundant solve when the next (final) objective
+        // restores all original identity variables. The preceding machine
+        // solution may contain grouped y and is not a decodable final witness.
+        const impliedCost =
+          objectiveIndex === 3 &&
+          nextObjectiveKey === 'kinds' &&
+          objectiveIndex + 2 === objectives.length &&
+          stageDomain === domain &&
+          final &&
+          final.domain === stageDomain &&
+          final.solution.status === 'optimal'
+            ? tryDerivePostMachineProductionCostFix(stageDomain, fixes)
+            : null
+        if (impliedCost !== null) {
+          fixes.push({ objective: 'cost', value: impliedCost })
+          postMachineCostImplied = true
+          trace('objective-implied-fix', {
+            index: objectiveIndex + 1,
+            objective: 'cost',
+            optimum: impliedCost,
+            proof: 'zero-slack-post-machine',
+          })
+          trace('objective-fixed', {
+            index: objectiveIndex + 1,
+            objective: 'cost',
+            optimum: impliedCost,
+          })
+          currentDomain = continuationDomain
+          continue
+        }
+
         const pairParityOptimum =
           await tryPostMaximumIngredientCostPairParityOptimum(
             stageDomain,
@@ -2309,6 +2394,17 @@ export const highsSolverAdapter: BatchOptimizerSolver = {
       }
 
       if (solution.status !== 'optimal') {
+        // An exact machine prefix already established feasibility, and the
+        // implied cost equality cannot remove any feasible prefix solution.
+        // A contradictory downstream infeasible status is an invariant
+        // failure, not evidence that the player's request is infeasible.
+        if (
+          postMachineCostImplied &&
+          objectiveKey === 'kinds' &&
+          solution.status === 'infeasible'
+        ) {
+          throw new Error('Post-machine implied cost continuation contradicted a feasible exact prefix')
+        }
         const [
           inventoryShortfalls,
           inventoryCustomerCapacity,
