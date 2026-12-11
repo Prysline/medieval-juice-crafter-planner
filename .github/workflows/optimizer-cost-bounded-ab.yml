@@ -1,0 +1,38 @@
+name: "Optimizer #308 bounded cost-proof A/B"
+on:
+  push:
+    branches:
+      - dev/optimizer-post-machine-cost-proof
+    paths:
+      - .github/workflows/optimizer-cost-bounded-ab.yml
+      - scripts/optimizer-cost-abba.mjs
+      - src/domain/optimizerDevCostBoundedComparison.test.ts
+permissions:
+  contents: read
+concurrency:
+  group: optimizer-308-cost-abba-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  bounded-cost-abba:
+    if: github.repository == 'Prysline/medieval-juice-crafter-planner'
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install dependencies without creating a lockfile
+        run: npm install --no-package-lock --no-audit --no-fund
+      - name: Run exact pinned 12-customer ABBA (60s cap per arm)
+        run: node scripts/optimizer-cost-abba.mjs
+      - name: Upload bounded evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: optimizer-308-bounded-abba-${{ github.run_id }}
+          path: artifacts/optimizer-cost-abba.json
+          if-no-files-found: error
+          retention-days: 14
