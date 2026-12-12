@@ -107,6 +107,7 @@ interface HighsStageOptions {
   aggregateEquivalentMaximumCostAssignments?: boolean
   aggregateEquivalentMaximumCostProductionUnits?: boolean
   exactGroupedAssignmentCapacity?: boolean
+  zeroSlackProjectedKinds?: boolean
   tightenRecipeBoundsFromMinimumCostFix?: boolean
   tightenRecipeBoundsFromCustomerCapacity?: boolean
   tightenOperationBoundsFromRecipeBounds?: boolean
@@ -261,6 +262,34 @@ export function tryDerivePostMachineProductionCostFix(
   return Number.isSafeInteger(impliedCost) ? impliedCost : null
 }
 
+// Narrow diagnostic gate: no other objective or identity-sensitive constraint
+// may enter the transportation projection. Keep all original recipe x and op.
+export function zeroSlackKindsProjectionIsSafe(
+  domain: BatchOptimizationModel,
+  fixes: ObjectiveFix[],
+): boolean {
+  if (fixes.length !== 4 || fixes[3].objective !== 'cost') return false
+  const cost = tryDerivePostMachineProductionCostFix(domain, fixes.slice(0, 3))
+  if (cost === null || cost !== fixes[3].value) return false
+  if (domain.request.materialSourceMode !== undefined &&
+      domain.request.materialSourceMode !== 'normal') return false
+  const customers = new Set(domain.serviceableCustomerIds)
+  const ids = new Set<string>()
+  // The existing grouping and assignment maps use these separators.
+  const safeId = (id: string) => id.length > 0 && !/[\u001d\u001e\u001f]/.test(id)
+  if (customers.size !== domain.serviceableCustomerIds.length ||
+      [...customers].some(id => !safeId(id))) return false
+  for (const recipe of domain.recipes) {
+    const id = recipe.candidate.id
+    if (!safeId(id) || ids.has(id)) return false
+    ids.add(id)
+    const eligible = new Set(recipe.eligibleCustomerIds)
+    if (eligible.size === 0 || eligible.size !== recipe.eligibleCustomerIds.length ||
+        [...eligible].some(id => !customers.has(id))) return false
+  }
+  return true
+}
+
 function initialFinishedJarEmptyingThresholds(
   jars: readonly { recipeId: string | null; servings: number }[],
 ): Map<string, number[]> {
@@ -349,6 +378,20 @@ function buildHighsStage(
     needsAnyObjective('jarSwitches') || hasJarHardConstraint
   const needsRecipeUsageStructure =
     needsAnyObjective('kinds') || needsJarStructure
+  if (options.zeroSlackProjectedKinds && (
+    objective !== 'kinds' ||
+    !zeroSlackKindsProjectionIsSafe(domain, fixes) ||
+    !options.aggregateEquivalentMaximumCostAssignments ||
+    !options.exactGroupedAssignmentCapacity ||
+    !options.relaxAssignmentVariables ||
+    options.aggregateEquivalentAssignments ||
+    options.aggregateEquivalentMaximumCostProductionUnits ||
+    options.allowUnassignedCustomers || options.fixedRecipeUnits ||
+    options.machineOperationKinds || options.machineOperationActiveEdgeLowerBound ||
+    needsJarStructure || hasJarFillHardConstraint
+  )) {
+    throw new Error('Invalid zero-slack projected kinds formulation')
+  }
   const needsProductionOperations =
     needsAnyObjective('machineOperations', 'jarFillOperations') ||
     hasJarFillHardConstraint
@@ -544,10 +587,14 @@ function buildHighsStage(
       }
 
       if (needsRecipeUsageStructure) {
-        zByRecipeId.set(
-          recipe.candidate.id,
-          model.boolVar(`z_${recipeIndex}`),
-        )
+        const z = model.boolVar(`z_${recipeIndex}`)
+        zByRecipeId.set(recipe.candidate.id, z)
+        if (options.zeroSlackProjectedKinds) {
+          // Zero slack implies assigned servings = 2*x for EVERY recipe.
+          // Thus usage is exactly positive original x, not positive group flow.
+          model.addConstraint(z.minus(x).leq(0), `projected_usage_lower_${recipeIndex}`)
+          model.addConstraint(x.minus(z.times(recipeUpperBound)).leq(0), `projected_usage_upper_${recipeIndex}`)
+        }
       }
     })
   }
@@ -2024,7 +2071,173 @@ async function diagnoseInventoryOnlyCustomerCapacity(
   }
 }
 
-export const highsSolverAdapter: BatchOptimizerSolver = {
+type StageBuild = ReturnType<typeof buildHighsStage>
+type StageSolution = Awaited<ReturnType<Model['solve']>>
+type StageTrace = (step: string, details?: Record<string, string | number>) => void
+
+// Solver integers can have small numerical residuals. Reject anything beyond
+// this tolerance, and independently verify exact integer arithmetic afterward.
+function exactWitnessInteger(value: number | undefined): number | null {
+  if (value === undefined || !Number.isFinite(value)) return null
+  const rounded = Math.round(value)
+  return Number.isSafeInteger(rounded) && rounded >= 0 &&
+    Math.abs(value - rounded) <= 1e-6 ? rounded : null
+}
+
+// Independent of grouped y and model objective evaluation. All IDs, counts,
+// capacities and five objective values must agree with the original domain.
+export function verifyZeroSlackKindsWitness(
+  domain: BatchOptimizationModel,
+  fixes: ObjectiveFix[],
+  kinds: number,
+  units: ReadonlyMap<string, number>,
+  assignments: BatchSolverSolution['assignments'],
+): boolean {
+  if (!zeroSlackKindsProjectionIsSafe(domain, fixes) ||
+      !Number.isSafeInteger(kinds) || kinds < 1 || kinds > fixes[0].value ||
+      units.size !== domain.recipes.length ||
+      assignments.length !== domain.serviceableCustomerIds.length) return false
+  const recipes = new Map(domain.recipes.map(r => [r.candidate.id, r]))
+  const customers = new Set(domain.serviceableCustomerIds)
+  const seen = new Set<string>()
+  const counts = new Map<string, number>()
+  let assignedCost = 0
+  for (const assignment of assignments) {
+    const recipe = recipes.get(assignment.recipeId)
+    if (!recipe || !customers.has(assignment.customerId) ||
+        seen.has(assignment.customerId) ||
+        !recipe.eligibleCustomerIds.includes(assignment.customerId)) return false
+    seen.add(assignment.customerId)
+    counts.set(assignment.recipeId, (counts.get(assignment.recipeId) ?? 0) + 1)
+    assignedCost += recipe.juiceUnitIngredientCost
+  }
+  let totalUnits = 0
+  let cost = 0
+  const selections: RecipeUnitSelection[] = []
+  for (const [id, count] of units) {
+    const recipe = recipes.get(id)
+    if (!recipe || !Number.isSafeInteger(count) || count < 0 ||
+        count > fixes[0].value || (counts.get(id) ?? 0) !== 2 * count) return false
+    totalUnits += count
+    cost += count * recipe.juiceUnitIngredientCost
+    if (count > 0) selections.push({ recipeId: id, units: count })
+  }
+  if (seen.size !== customers.size || totalUnits !== fixes[0].value ||
+      -assignedCost !== fixes[1].value || cost !== fixes[3].value ||
+      counts.size !== kinds || selections.length !== kinds) return false
+  // The helper rounds and ignores unknown IDs, so validate them above first.
+  return machineOperationBreakdownForSelection(domain, selections).total === fixes[2].value
+}
+
+function readOriginalRecipeUnits(
+  domain: BatchOptimizationModel,
+  built: StageBuild,
+  solution: StageSolution,
+): Map<string, number> | null {
+  if (built.xByRecipeId.size !== domain.recipes.length) return null
+  const units = new Map<string, number>()
+  for (const recipe of domain.recipes) {
+    const id = recipe.candidate.id
+    const variable = built.xByRecipeId.get(id)
+    if (!variable) return null
+    const count = exactWitnessInteger(solution.getValue(variable))
+    if (count === null) return null
+    units.set(id, count)
+  }
+  return units
+}
+
+async function tryVerifiedProjectedKinds(
+  domain: BatchOptimizationModel,
+  fixes: ObjectiveFix[],
+  trace: StageTrace,
+): Promise<{ built: StageBuild; solution: StageSolution; optimum: number } | null> {
+  if (!zeroSlackKindsProjectionIsSafe(domain, fixes)) return null
+  const reject = (reason: string) => {
+    trace('projected-kinds-fallback', { reason })
+    return null
+  }
+  try {
+    const built = buildHighsStage(domain, 'kinds', fixes, {
+      zeroSlackProjectedKinds: true,
+      aggregateEquivalentMaximumCostAssignments: true,
+      exactGroupedAssignmentCapacity: true,
+      relaxAssignmentVariables: true,
+      tightenRecipeBoundsFromCustomerCapacity: true,
+      tightenOperationBoundsFromRecipeBounds: true,
+    })
+    trace('projected-kinds-model-built', {
+      recipes: domain.recipes.length,
+      fixedObjectives: fixes.length,
+      productionVariables: built.xByRecipeId.size,
+      assignmentVariables: built.yByCustomerRecipe.size,
+      operationVariables: built.operationByEdgeKey.size,
+      usageVariables: domain.recipes.length,
+    })
+    trace('projected-kinds-solve-start')
+    const solution = await built.model.solve()
+    trace('projected-kinds-solve-end', { status: solution.status })
+    if (solution.status !== 'optimal') return reject('projected-' + solution.status)
+    const optimum = exactWitnessInteger(solution.objective)
+    const units = readOriginalRecipeUnits(domain, built, solution)
+    if (optimum === null || !units || optimum < 1 || optimum > fixes[0].value ||
+        [...units.values()].filter(n => n > 0).length !== optimum ||
+        [...units.values()].reduce((total, n) => total + n, 0) !== fixes[0].value) {
+      return reject('projected-invalid-integer-witness')
+    }
+    // Only NOW fix all original x, including zero identities. The tentative
+    // kinds fix belongs to this local verifier, not to the main fixes array.
+    const verify = buildHighsStage(domain, 'kinds', [
+      ...fixes, { objective: 'kinds', value: optimum },
+    ], { fixedRecipeUnits: units })
+    trace('projected-kinds-fixed-x-model-built', {
+      recipes: domain.recipes.length,
+      fixedObjectives: fixes.length + 1,
+      productionVariables: verify.xByRecipeId.size,
+      assignmentVariables: verify.yByCustomerRecipe.size,
+      operationVariables: verify.operationByEdgeKey.size,
+    })
+    trace('projected-kinds-fixed-x-solve-start')
+    const witness = await verify.model.solve()
+    trace('projected-kinds-fixed-x-solve-end', { status: witness.status })
+    if (witness.status !== 'optimal') return reject('fixed-x-' + witness.status)
+    const verifiedUnits = readOriginalRecipeUnits(domain, verify, witness)
+    if (!verifiedUnits || [...units].some(([id, n]) => verifiedUnits.get(id) !== n) ||
+        exactWitnessInteger(witness.objective) !== optimum) return reject('fixed-x-units-or-objective')
+    const assignments: BatchSolverSolution['assignments'] = []
+    let inspected = 0
+    for (const recipe of domain.recipes) {
+      for (const customerId of recipe.eligibleCustomerIds) {
+        const variable = verify.yByCustomerRecipe.get(`${customerId}\u001f${recipe.candidate.id}`)
+        if (!variable) return reject('fixed-x-missing-assignment-variable')
+        inspected++
+        const value = exactWitnessInteger(witness.getValue(variable))
+        if (value !== 0 && value !== 1) return reject('fixed-x-invalid-assignment-value')
+        if (value === 1) assignments.push({ customerId, recipeId: recipe.candidate.id })
+      }
+    }
+    if (inspected !== verify.yByCustomerRecipe.size ||
+        !verifyZeroSlackKindsWitness(domain, fixes, optimum, verifiedUnits, assignments)) {
+      return reject('independent-witness-mismatch')
+    }
+    let operationCount = 0
+    for (const variable of verify.operationByEdgeKey.values()) {
+      const count = exactWitnessInteger(witness.getValue(variable))
+      if (count === null) return reject('fixed-x-invalid-operation-value')
+      operationCount += count
+    }
+    if (operationCount !== fixes[2].value) return reject('fixed-x-operation-mismatch')
+    trace('projected-kinds-verified', { optimum, assignments: assignments.length })
+    // Return only original-domain variables, never grouped assignment keys.
+    return { built: verify, solution: witness, optimum }
+  } catch {
+    // This is an opt-in experiment. Never convert a failed projection into
+    // proof of infeasibility, or leak recipe/customer data in diagnostics.
+    return reject('projection-or-verification-error')
+  }
+}
+
+const createHighsSolverAdapter = (enableProjectedKinds: boolean): BatchOptimizerSolver => ({
   async solve(
     domain: BatchOptimizationModel,
     priorities: OptimizationCriterion[],
@@ -2276,6 +2489,22 @@ export const highsSolverAdapter: BatchOptimizerSolver = {
         }
       }
 
+      if (
+        enableProjectedKinds && postMachineCostImplied &&
+        objectiveKey === 'kinds' && objectiveIndex === objectives.length - 1 &&
+        stageDomain === domain && !allowPartialAssignments
+      ) {
+        const verified = await tryVerifiedProjectedKinds(stageDomain, fixes, trace)
+        if (verified) {
+          final = { domain: stageDomain, built: verified.built, solution: verified.solution }
+          fixes.push({ objective: 'kinds', value: verified.optimum })
+          trace('objective-fixed', { index: objectiveIndex + 1, objective: 'kinds', optimum: verified.optimum })
+          currentDomain = continuationDomain
+          continue
+        }
+        // No tentative kinds fix or fixed x survives into the generic solve.
+      }
+
       let usingMinimumWasteGrouping =
         objectiveIndex === 0 &&
         objectiveKey === 'productionUnits' &&
@@ -2404,6 +2633,9 @@ export const highsSolverAdapter: BatchOptimizerSolver = {
           solution.status === 'infeasible'
         ) {
           throw new Error('Post-machine implied cost continuation contradicted a feasible exact prefix')
+        }
+        if (enableProjectedKinds && postMachineCostImplied && objectiveKey === 'kinds') {
+          throw new Error(`Exact kinds continuation unresolved: ${solution.status}`)
         }
         const [
           inventoryShortfalls,
@@ -2558,4 +2790,9 @@ export const highsSolverAdapter: BatchOptimizerSolver = {
       },
     }
   },
-}
+})
+
+export const highsSolverAdapter = createHighsSolverAdapter(false)
+// Explicit diagnostic dependency injection only. No UI, Worker or default
+// routing selects this adapter; do not promote without correctness and timing.
+export const zeroSlackKindsProjectionSolverAdapter = createHighsSolverAdapter(true)
