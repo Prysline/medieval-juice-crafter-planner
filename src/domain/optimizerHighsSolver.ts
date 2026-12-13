@@ -1,4 +1,5 @@
 import { Model, sum } from '@bubblyworld/highs-ts'
+import { auditZeroSlackMachineBounds } from './optimizerDevZeroSlackMachineBoundAudit'
 import { PROCESSING_STACK_CAPACITY } from './inventoryRules'
 import { juiceStateIdentity } from './juiceStateIdentity'
 import {
@@ -108,6 +109,7 @@ interface HighsStageOptions {
   aggregateEquivalentMaximumCostProductionUnits?: boolean
   exactGroupedAssignmentCapacity?: boolean
   zeroSlackProjectedKinds?: boolean
+  zeroSlackMachineBounds?: ReturnType<typeof auditZeroSlackMachineBounds>
   tightenRecipeBoundsFromMinimumCostFix?: boolean
   tightenRecipeBoundsFromCustomerCapacity?: boolean
   tightenOperationBoundsFromRecipeBounds?: boolean
@@ -290,6 +292,40 @@ export function zeroSlackKindsProjectionIsSafe(
   return true
 }
 
+// Exact fixes must come from the preceding optimal stages, never from an
+// inferred even customer count. Keep this opt-in gate narrower than the
+// ordinary continuation: no unresolved/excluded selection or jar hard limit.
+export function deriveZeroSlackMachineBounds(
+  domain: BatchOptimizationModel,
+  fixes: ObjectiveFix[],
+  fullCoverage: boolean,
+): ReturnType<typeof auditZeroSlackMachineBounds> | null {
+  if (!fullCoverage || fixes.length !== 2 ||
+      postMaximumIngredientCostPairParitySlack(domain, fixes) !== 0 ||
+      fixes.some(fix => !Number.isSafeInteger(fix.value)) ||
+      fixes[0].value <= 0 || fixes[1].value > 0 ||
+      !Number.isSafeInteger(-fixes[1].value / 2) ||
+      domain.unresolvedCustomerIds.length !== 0 ||
+      domain.excludedSuppliedCustomerIds.length !== 0 ||
+      domain.request.customerIds.length !== domain.serviceableCustomerIds.length ||
+      new Set(domain.request.customerIds).size !== domain.serviceableCustomerIds.length ||
+      domain.request.customerIds.some(id => !domain.serviceableCustomerIds.includes(id)) ||
+      normalizedInitialCarriedJuiceJars(domain.request).some(jar => jar.servings !== 0)) {
+    return null
+  }
+  try {
+    const maxCost = domain.recipes.reduce((max, recipe) =>
+      Math.max(max, recipe.juiceUnitIngredientCost), 0)
+    const maxAssignedCost = domain.serviceableCustomerIds.length * maxCost
+    if (!Number.isSafeInteger(maxAssignedCost) || -fixes[1].value > maxAssignedCost) return null
+    return auditZeroSlackMachineBounds(domain, {
+      fullCoverage: true, exactProductionUnits: fixes[0].value,
+    }, PROCESSING_STACK_CAPACITY)
+  } catch {
+    return null
+  }
+}
+
 function initialFinishedJarEmptyingThresholds(
   jars: readonly { recipeId: string | null; servings: number }[],
 ): Map<string, number[]> {
@@ -392,6 +428,24 @@ function buildHighsStage(
   )) {
     throw new Error('Invalid zero-slack projected kinds formulation')
   }
+  const bounds = options.zeroSlackMachineBounds
+  if (bounds && (
+    objective !== 'machineOperations' ||
+    fixes.length !== 2 ||
+    postMaximumIngredientCostPairParitySlack(domain, fixes) !== 0 ||
+    !options.aggregateEquivalentMaximumCostAssignments ||
+    !options.exactGroupedAssignmentCapacity || !options.relaxAssignmentVariables ||
+    !options.tightenRecipeBoundsFromCustomerCapacity ||
+    !options.tightenOperationBoundsFromRecipeBounds ||
+    options.productionCostFix !== -fixes[1].value / 2 ||
+    options.aggregateEquivalentAssignments || options.aggregateEquivalentMaximumCostProductionUnits ||
+    options.allowUnassignedCustomers || options.fixedRecipeUnits ||
+    options.machineOperationKinds || options.machineOperationActiveEdgeLowerBound ||
+    needsJarStructure || hasJarFillHardConstraint || needsRecipeUsageStructure
+  )) throw new Error('Invalid zero-slack machine bound formulation')
+  const recipeFloorById = bounds && new Map(bounds.recipeBounds.map(r => [r.id, r.floor]))
+  const groupFloorByKey = bounds && new Map(bounds.groupBounds.map(g => [g.key, g.floor]))
+  const edgeBoundsByKey = bounds && new Map(bounds.edges.map(e => [e.key, e]))
   const needsProductionOperations =
     needsAnyObjective('machineOperations', 'jarFillOperations') ||
     hasJarFillHardConstraint
@@ -560,7 +614,10 @@ function buildHighsStage(
               ),
             )
           : maxJuiceUnitsPerRecipe
+      const recipeFloor = recipeFloorById?.get(recipe.candidate.id)
+      if (bounds && recipeFloor === undefined) throw new Error('Missing original recipe bound')
       const recipeUpperBound = Math.min(
+        recipeFloor ?? computedRecipeUpperBound,
         computedRecipeUpperBound,
         recipe.maxProductionUnits === undefined
           ? computedRecipeUpperBound
@@ -851,6 +908,18 @@ function buildHighsStage(
         0,
       )
 
+      if (groupFloorByKey) {
+        const floor = groupFloorByKey.get(JSON.stringify([
+          group.eligibleCustomerIds, group.ingredientCost,
+        ]))
+        if (floor === undefined) throw new Error('Missing original group bound')
+        const originalUnits = group.recipes.map(recipe => {
+          const x = xByRecipeId.get(recipe.candidate.id)
+          if (!x) throw new Error('Missing original recipe variable')
+          return x
+        })
+        model.addConstraint(sum(...originalUnits).leq(floor), `zero_slack_group_floor_${groupIndex}`)
+      }
       const groupedCapacity =
         sum(...assignmentVars).minus(sum(...capacityTerms))
       model.addConstraint(
@@ -985,8 +1054,12 @@ function buildHighsStage(
 
     ;[...quantityTermsByEdgeKey.entries()].forEach(
       ([edgeKey, quantityTerms], edgeIndex) => {
-        const quantityUpperBound =
-          quantityUpperBoundByEdgeKey.get(edgeKey) ?? 0
+        const edgeBound = edgeBoundsByKey?.get(edgeKey)
+        if (bounds && !edgeBound) throw new Error('Missing original edge bound')
+        const originalQuantityUpperBound = quantityUpperBoundByEdgeKey.get(edgeKey) ?? 0
+        const quantityUpperBound = edgeBound
+          ? Math.min(originalQuantityUpperBound, edgeBound.quantity.groupFloor, edgeBound.quantity.groupGlobal)
+          : originalQuantityUpperBound
         const operationUpperBound =
           options.machineOperationActiveEdgeLowerBound
             ? 1
@@ -1005,6 +1078,14 @@ function buildHighsStage(
         )
         operationByEdgeKey.set(edgeKey, operationCount)
         const quantityExpression = sum(...quantityTerms)
+        // Retain q, its multiplicities and every original op variable.
+        // ceil(q_upper / stack) caps only the minimum-operation witness;
+        // this is safe here because ALL op have positive unit objective cost
+        // and no other constraint requires nonminimal op.
+        if (edgeBound) model.addConstraint(
+          quantityExpression.leq(quantityUpperBound),
+          `zero_slack_quantity_upper_${edgeIndex}`,
+        )
 
         model.addConstraint(
           options.machineOperationActiveEdgeLowerBound
@@ -2237,7 +2318,121 @@ async function tryVerifiedProjectedKinds(
   }
 }
 
-const createHighsSolverAdapter = (enableProjectedKinds: boolean): BatchOptimizerSolver => ({
+async function tryBoundedZeroSlackMachineStage(
+  domain: BatchOptimizationModel,
+  fixes: ObjectiveFix[],
+  bounds: NonNullable<HighsStageOptions['zeroSlackMachineBounds']>,
+  trace: StageTrace,
+): Promise<{ built: StageBuild; solution: StageSolution; optimum: number } | null> {
+  const reject = (reason: string) => {
+    trace('zero-slack-machine-bounds-fallback', { reason })
+    return null
+  }
+  try {
+    const built = buildHighsStage(domain, 'machineOperations', fixes, {
+      zeroSlackMachineBounds: bounds,
+      aggregateEquivalentMaximumCostAssignments: true,
+      exactGroupedAssignmentCapacity: true,
+      relaxAssignmentVariables: true,
+      tightenRecipeBoundsFromCustomerCapacity: true,
+      tightenOperationBoundsFromRecipeBounds: true,
+      productionCostFix: -fixes[1].value / 2,
+    })
+    trace('zero-slack-machine-bounds-model-built', {
+      fixedObjectives: fixes.length,
+      productionVariables: built.xByRecipeId.size,
+      assignmentVariables: built.yByCustomerRecipe.size,
+      operationVariables: built.operationByEdgeKey.size,
+      groupConstraints: bounds.groupBounds.length,
+      zeroRecipeBounds: bounds.summary.recipes.zero,
+      zeroEdges: bounds.summary.profiles.groupGlobal.zeroQuantityEdges,
+      quantityUpperSum: bounds.summary.profiles.groupGlobal.quantityUpperBoundSum,
+    })
+    trace('zero-slack-machine-bounds-solve-start')
+    const solution = await built.model.solve()
+    trace('zero-slack-machine-bounds-solve-end', { status: solution.status })
+    if (solution.status !== 'optimal') return reject('machine-' + solution.status)
+    const optimum = exactWitnessInteger(solution.objective)
+    const units = readOriginalRecipeUnits(domain, built, solution)
+    if (optimum === null || !units ||
+        [...units.values()].reduce((total, n) => total + n, 0) !== fixes[0].value ||
+        bounds.recipeBounds.some(r => (units.get(r.id) ?? -1) < 0 ||
+          units.get(r.id)! > r.floor)) return reject('invalid-original-units')
+    const cost = domain.recipes.reduce((total, recipe) =>
+      total + units.get(recipe.candidate.id)! * recipe.juiceUnitIngredientCost, 0)
+    if (cost !== -fixes[1].value / 2) return reject('invalid-prefix-cost')
+
+    // Independently inspect the grouped flow without decoding fractional y.
+    // With fixed integer x this is an integral transportation network; a
+    // feasible continuous flow certifies existence of an original assignment.
+    const groups = new Map<string, { eligible: string[]; units: number; cost: number }>()
+    for (const recipe of domain.recipes) {
+      const eligible = [...recipe.eligibleCustomerIds].sort()
+      const key = JSON.stringify([eligible, recipe.juiceUnitIngredientCost])
+      const group = groups.get(key)
+      if (group) group.units += units.get(recipe.candidate.id)!
+      else groups.set(key, {
+        eligible, units: units.get(recipe.candidate.id)!, cost: recipe.juiceUnitIngredientCost,
+      })
+    }
+    if (groups.size !== bounds.groupBounds.length) return reject('invalid-group-identity')
+    const customerFlow = new Map<string, number>()
+    let inspected = 0
+    const tolerance = 1e-6
+    for (const bound of bounds.groupBounds) {
+      const group = groups.get(bound.key)
+      if (!group || group.units > bound.floor) return reject('invalid-group-capacity')
+      const key = group.eligible.join('\u001e') + '\u001d' + group.cost
+      let total = 0
+      for (const id of group.eligible) {
+        const variable = built.yByCustomerRecipe.get(id + '\u001f' + key)
+        if (!variable) return reject('missing-group-flow')
+        const value = solution.getValue(variable)
+        if (value === undefined || !Number.isFinite(value) ||
+            value < -tolerance || value > 1 + tolerance) return reject('invalid-group-flow')
+        total += value
+        customerFlow.set(id, (customerFlow.get(id) ?? 0) + value)
+        inspected++
+      }
+      if (Math.abs(total - 2 * group.units) > tolerance) return reject('invalid-group-flow-capacity')
+    }
+    if (inspected !== built.yByCustomerRecipe.size ||
+        customerFlow.size !== domain.serviceableCustomerIds.length ||
+        domain.serviceableCustomerIds.some(id => Math.abs((customerFlow.get(id) ?? 0) - 1) > tolerance)) {
+      return reject('invalid-full-coverage-flow')
+    }
+    const quantities = new Map<string, number>()
+    for (const recipe of domain.recipes) {
+      for (const edge of recipe.productionPath.edges) {
+        quantities.set(edge.key, (quantities.get(edge.key) ?? 0) + units.get(recipe.candidate.id)!)
+      }
+    }
+    if (quantities.size !== bounds.edges.length ||
+        built.operationByEdgeKey.size !== quantities.size) return reject('invalid-edge-identity')
+    let machine = 0
+    for (const edge of bounds.edges) {
+      const quantity = quantities.get(edge.key)
+      const variable = built.operationByEdgeKey.get(edge.key)
+      if (quantity === undefined || !variable ||
+          quantity > edge.quantity.groupGlobal) return reject('invalid-edge-quantity')
+      const minimum = Math.ceil(quantity / PROCESSING_STACK_CAPACITY)
+      if (exactWitnessInteger(solution.getValue(variable)) !== minimum) return reject('nonminimal-operation-witness')
+      machine += minimum
+    }
+    if (machine !== optimum) return reject('invalid-machine-objective')
+    trace('zero-slack-machine-bounds-verified', { optimum })
+    // This witness only fixes M. Never fix its x or decode its grouped y.
+    // The existing later kinds/fixed-x/original-domain path is unchanged.
+    return { built, solution, optimum }
+  } catch {
+    return reject('machine-formulation-or-verification-error')
+  }
+}
+
+const createHighsSolverAdapter = (
+  enableProjectedKinds: boolean,
+  enableZeroSlackMachineBounds = false,
+): BatchOptimizerSolver => ({
   async solve(
     domain: BatchOptimizationModel,
     priorities: OptimizationCriterion[],
@@ -2529,6 +2724,25 @@ const createHighsSolverAdapter = (enableProjectedKinds: boolean): BatchOptimizer
         Number.isInteger(maximumIngredientCostContinuationProductionCost) &&
         maximumIngredientCostContinuationProductionCost >= 0
 
+      if (enableZeroSlackMachineBounds &&
+          objectiveIndex === 2 && objectiveKey === 'machineOperations' &&
+          objectives.length === 5 && nextObjectiveKey === 'cost' && objectives[4] === 'kinds' &&
+          stageDomain === domain && usingMaximumIngredientCostContinuationGrouping) {
+        const bounds = deriveZeroSlackMachineBounds(domain, fixes, !allowPartialAssignments)
+        if (bounds) {
+          const candidate = await tryBoundedZeroSlackMachineStage(domain, fixes, bounds, trace)
+          if (candidate) {
+            final = { domain, built: candidate.built, solution: candidate.solution }
+            fixes.push({ objective: 'machineOperations', value: candidate.optimum })
+            trace('objective-fixed', { index: objectiveIndex + 1, objective: 'machineOperations', optimum: candidate.optimum })
+            currentDomain = continuationDomain
+            continue
+          }
+          // Failed opt-in result cannot append a tentative M or constrain x.
+          // Continue with the original grouped machine and its generic fallback.
+        } else trace('zero-slack-machine-bounds-gate-rejected')
+      }
+
       let built = buildHighsStage(
         stageDomain,
         objectiveKey,
@@ -2796,3 +3010,6 @@ export const highsSolverAdapter = createHighsSolverAdapter(false)
 // Explicit diagnostic dependency injection only. No UI, Worker or default
 // routing selects this adapter; do not promote without correctness and timing.
 export const zeroSlackKindsProjectionSolverAdapter = createHighsSolverAdapter(true)
+// Same #309 kinds projection in both research arms; the only opt-in
+// difference is the machine-stage bound formulation.
+export const zeroSlackMachineBoundSolverAdapter = createHighsSolverAdapter(true, true)
