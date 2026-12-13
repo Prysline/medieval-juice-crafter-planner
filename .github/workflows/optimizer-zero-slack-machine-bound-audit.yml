@@ -1,0 +1,61 @@
+name: "C1 zero-slack machine structural bound audit"
+on:
+  push:
+    branches:
+      - dev/optimizer-zero-slack-machine-bound-audit
+    paths:
+      - .github/workflows/optimizer-zero-slack-machine-bound-audit.yml
+      - src/domain/optimizerDevZeroSlackMachineBoundAudit.ts
+      - src/domain/optimizerDevZeroSlackMachineBoundAudit.test.ts
+permissions:
+  contents: read
+concurrency:
+  group: optimizer-zero-slack-machine-bound-audit-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  structure-only:
+    if: github.repository == 'Prysline/medieval-juice-crafter-planner'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      OPTIMIZER_DEV_ZERO_SLACK_BOUND_AUDIT: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Verify source and structure-only change boundary
+        run: |
+          test "$(git rev-parse HEAD:src/domain/optimizerHighsSolver.ts)" = f9d5fd66e70198cbeeabd6ba98f18fe993fa9fac
+          git merge-base --is-ancestor 8deed41ef38dc55a93bbbcfbb70a0eebd1b8e44f HEAD
+          diff -u <(printf '%s\n' .github/workflows/optimizer-zero-slack-machine-bound-audit.yml src/domain/optimizerDevZeroSlackMachineBoundAudit.test.ts src/domain/optimizerDevZeroSlackMachineBoundAudit.ts) <(git diff --name-only 8deed41ef38dc55a93bbbcfbb70a0eebd1b8e44f..HEAD | sort)
+      - name: Install shared dependencies
+        run: npm install --no-package-lock --no-audit --no-fund
+      - name: Run exhaustive and pinned structure-only tests (no solver)
+        shell: bash
+        run: |
+          mkdir -p artifacts
+          set -o pipefail
+          npx vitest run src/domain/optimizerDevZeroSlackMachineBoundAudit.test.ts --reporter=verbose --maxWorkers=1 | tee artifacts/optimizer-zero-slack-machine-bound-audit.log
+          node --input-type=module <<'NODE'
+          import { readFileSync, writeFileSync } from 'node:fs'
+          import assert from 'node:assert/strict'
+          const log=readFileSync('artifacts/optimizer-zero-slack-machine-bound-audit.log','utf8').replace(/\x1b\[[0-9;]*m/g,'')
+          const parse=marker=>log.split(/\r?\n/).filter(l=>l.includes(marker+' ')).map(l=>JSON.parse(l.slice(l.indexOf(marker+' ')+marker.length+1)))
+          const synthetic=parse('[zero-slack-synthetic-exhaustive]')
+          const audits=parse('[zero-slack-machine-bound-audit]')
+          assert.equal(synthetic.length,1)
+          assert.deepEqual(audits.map(a=>a.size),[12,16,20])
+          assert.ok([...synthetic,...audits].every(a=>a.solverInvocations===0))
+          writeFileSync('artifacts/optimizer-zero-slack-machine-bound-audit.json',JSON.stringify({checkoutSha:process.env.GITHUB_SHA,solverBlob:'f9d5fd66e70198cbeeabd6ba98f18fe993fa9fac',synthetic:synthetic[0],audits},null,2)+'\n')
+          NODE
+      - name: Upload structure-only evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: optimizer-zero-slack-machine-bounds-${{ github.run_id }}
+          path: artifacts/optimizer-zero-slack-machine-bound-audit.*
+          if-no-files-found: error
+          retention-days: 14
