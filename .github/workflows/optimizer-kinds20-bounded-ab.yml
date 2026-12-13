@@ -1,0 +1,42 @@
+name: "Optimizer #309 nested 20-customer kinds-projection A/B"
+on:
+  push:
+    branches:
+      - dev/optimizer-zero-slack-kinds-projection
+    paths:
+      - .github/workflows/optimizer-kinds20-bounded-ab.yml
+      - scripts/optimizer-kinds20-abba.mjs
+      - src/domain/optimizerDevKinds20NestedComparison.test.ts
+permissions:
+  contents: read
+concurrency:
+  group: optimizer-309-kinds20-abba-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  bounded-kinds20-abba:
+    if: github.repository == 'Prysline/medieval-juice-crafter-planner'
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install shared dependencies without creating a lockfile
+        run: npm install --no-package-lock --no-audit --no-fund
+      - name: Check runner syntax and censoring semantics
+        run: |
+          node --check scripts/optimizer-kinds20-abba.mjs
+          node scripts/optimizer-kinds20-abba.mjs --self-test
+      - name: Run nested 20 structure preflight and ABBA (60s cap per arm)
+        run: node scripts/optimizer-kinds20-abba.mjs
+      - name: Upload bounded evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: optimizer-309-kinds20-abba-${{ github.run_id }}
+          path: artifacts/optimizer-kinds20-abba.json
+          if-no-files-found: error
+          retention-days: 14
